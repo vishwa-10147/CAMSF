@@ -126,7 +126,8 @@ pip install numpy pandas opencv-python-headless scikit-learn joblib matplotlib p
 git clone https://github.com/vishwa-10147/CAMSF.git && cd CAMSF
 ```
 
-KITTI images are optional. Without them, the replay uses the camera metrics
+To get all 9 drives' images on the Pi (camera + OXTS only, no LiDAR):
+`bash tools/download_kitti_drives.sh`. KITTI images are optional. Without them, the replay uses the camera metrics
 already stored in `results/camera_quality_metrics_<drive>.csv`; with them
 (`--dataset-root datasets/KITTI`) it computes the metrics live from each PNG,
 which is the realistic load.
