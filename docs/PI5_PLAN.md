@@ -130,6 +130,32 @@ Leave-one-drive-out bounds, all 9 drives, 2,472 frames:
 - `tests/test_online_camsf.py` proves causality: corrupting frames ≥ k leaves
   every output before k unchanged.
 
+## Raspberry Pi 5 results (aarch64, Raspberry Pi OS, metrics from CSV)
+
+All 9 drives, `--rate 0` (benchmark) and `--rate 10` (real time):
+
+| Drive | Frames | Online RMSE (m) | Mean latency (ms) | P95 latency (ms) | Deadline misses |
+|:--:|:--:|:--:|:--:|:--:|:--:|
+| 0001 | 108 | 2.44 | 0.26 | 0.31 | 0 |
+| 0002 | 77 | 4.51 | 0.28 | 0.30 | 0 |
+| 0005 | 154 | 2.54 | 0.31 | 0.64 | 0 |
+| 0009 | 447 | 2.72 | 0.28 | 0.30 | 0 |
+| 0011 | 233 | 2.30 | 0.28 | 0.30 | 0 |
+| 0015 | 297 | 3.12 | 0.28 | 0.31 | 0 |
+| 0018 | 270 | 1.77 | 0.27 | 0.29 | 0 |
+| 0020 | 86 | 2.54 | 0.67 | 1.30 | 0 |
+| 0022 | 800 | 3.26 | 0.27 | 0.32 | 0 |
+| **All** | **2472** | **2.88** | **≈0.29** | | **0** |
+
+- RMSE on the Pi is identical to the PC on every drive (deterministic across x86 and ARM).
+- Fusion uses about 0.3 % of the 100 ms frame budget (≈3,400 frames/s possible);
+  the Pi is only ~1.2× slower than the development PC (≈0.25 ms).
+- In real-time mode (`--rate 10`, drive 0001) the mean rises to 0.52 ms because the
+  CPU down-clocks while idle between frames; still 0 deadline misses.
+- CPU temperature stayed around 54 °C.
+- Still to measure: camera metrics computed from the KITTI images on the Pi
+  (`--dataset-root`), the heaviest stage.
+
 ## What to put in the report
 
 1. Table: per-stage latency (mean / p95 ms) on laptop vs Pi 5.
