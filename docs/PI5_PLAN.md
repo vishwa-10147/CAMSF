@@ -204,6 +204,29 @@ All 9 drives, `--rate 0` (benchmark) and `--rate 10` (real time):
   budget; image decoding and quality metrics dominate, fusion is ~1 % of it.
   A 30 Hz camera (33 ms budget) would be too tight at p95 without downscaling.
 
+## Raspberry Pi 5 results with live camera processing (all 9 drives)
+
+Camera metrics computed from every KITTI PNG on the Pi (`--dataset-root`, `--rate 0`):
+
+| Drive | Frames | Online RMSE (m) | Mean latency (ms) | P95 latency (ms) | Deadline misses |
+|:--:|:--:|:--:|:--:|:--:|:--:|
+| 0001 | 108 | 2.44 | 27.11 | 32.27 | 0 |
+| 0002 | 77 | 4.51 | 28.29 | 37.62 | 0 |
+| 0005 | 154 | 2.54 | 26.62 | 30.00 | 0 |
+| 0009 | 447 | 2.72 | 26.20 | 30.55 | 0 |
+| 0011 | 233 | 2.30 | 27.77 | 35.48 | 0 |
+| 0015 | 297 | 3.12 | 25.65 | 28.74 | 0 |
+| 0018 | 270 | 1.77 | 25.92 | 28.47 | 0 |
+| 0020 | 86 | 2.54 | 26.91 | 30.40 | 0 |
+| 0022 | 800 | 3.26 | 25.80 | 28.32 | 0 |
+| **All** | **2472** | **2.88** | **26.3** (frame-weighted) | ≤ 37.6 | **0** |
+
+- Full pipeline (PNG decode + 7 image metrics + confidence + weights + CDA-EKF) uses
+  about 26 % of the 100 ms budget; the worst drive's p95 is 37.6 ms.
+- RMSE is the same as with the stored metrics: live image processing on the Pi
+  reproduces the offline camera features.
+- CPU temperature ≈ 57 °C after all drives (no throttling).
+
 ## What to put in the report
 
 1. Table: per-stage latency (mean / p95 ms) on laptop vs Pi 5.
