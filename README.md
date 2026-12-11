@@ -273,7 +273,8 @@ The evaluation was corrected so that its numbers are not inflated:
 
 A causal, frame-by-frame version of CAMSF (`src/online_camsf.py`) and a 10 Hz
 replay/benchmark (`src/pi_replay.py`) target the Raspberry Pi 5. See
-[docs/PI5_PLAN.md](docs/PI5_PLAN.md) for the plan, setup and first results.
+[docs/PI5_PLAN.md](docs/PI5_PLAN.md) for the plan, setup and first results. The report (Chapter 5), the paper (Section 4.13) and the
+presentation include the Raspberry Pi 5 results and the PC vs Pi comparison.
 
 ```bash
 python -m src.pi_replay --rate 10   # real-time replay
