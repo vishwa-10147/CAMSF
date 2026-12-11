@@ -36,10 +36,25 @@ Feed KITTI one frame every 100 ms (10 Hz, the OXTS rate). Report deadline misses
 and the **online RMSE** next to the offline adaptive / fixed-noise baseline RMSE.
 **Deliverable:** table "offline vs online RMSE per drive" + real-time factor.
 
-### Phase 3 — Live fault injection
-While replaying, inject faults (GPS outage, camera blur/darkness, IMU noise)
-from the keyboard or CLI, and log how the weights react.
-**Deliverable:** figure showing weights shifting at injection time.
+### Phase 3 — Fault injection (done in code: `pi_replay.py --inject`)
+Inject faults over frame ranges and plot how the weights react:
+
+```bash
+python -m src.pi_replay --drives 2011_09_26_drive_0009_sync --rate 10 \
+    --inject gps:100-160 camera:220-280 imu:330-380
+```
+
+- `gps`: outage (no fix, `numsats=0`, `pos_accuracy=999`, EKF dead-reckons).
+- `camera`: heavy defocus + low light (applied to the image when
+  `--dataset-root` is given, otherwise to the stored metrics).
+- `imu`: Gaussian noise on accelerations/angular rates and on the EKF yaw-rate input.
+
+Writes `results/realtime/fault_response_<drive>.png`.
+Live keyboard/button injection moves to the Phase 4 dashboard.
+**Finding:** during a GPS outage the GPS confidence does not fall to zero,
+because a frozen position looks "perfectly stable" to the stability metrics.
+Worth discussing in the report (and a candidate fix: force GPS confidence to 0
+when there is no fix).
 
 ### Phase 4 — Live dashboard
 Small Streamlit/Flask page served by the Pi: trajectory (online vs GPS vs GT),

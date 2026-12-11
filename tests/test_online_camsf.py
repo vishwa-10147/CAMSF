@@ -47,3 +47,14 @@ def test_weights_are_valid_and_online_beats_fixed_noise_baseline():
     rmse = lambda s: np.sqrt(np.mean(np.square(s)))  # noqa: E731
     assert rmse(traj["Online Position Error (m)"]) < rmse(offline["Baseline Position Error (m)"])
     assert (lat["Total (ms)"] < 100).all()  # 10 Hz budget on any desktop-class CPU
+
+
+def test_injected_faults_lower_the_faulty_sensor_weight():
+    from src.pi_replay import parse_faults
+
+    faults = parse_faults(["camera:20-60", "imu:70-100", "gps:30-40"])
+    clean, _ = replay_drive(DRIVE, RESULTS, TRAIN, 0, None)
+    faulty, _ = replay_drive(DRIVE, RESULTS, TRAIN, 0, None, faults)
+    assert faulty.loc[25:60, "Camera Weight"].mean() < 0.5 * clean.loc[25:60, "Camera Weight"].mean()
+    assert faulty.loc[75:100, "IMU Weight"].mean() < 0.5 * clean.loc[75:100, "IMU Weight"].mean()
+    assert faulty["CAMERA Fault"].sum() == 41

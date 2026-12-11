@@ -8,6 +8,7 @@ results. Normalisation bounds are fitted leave-one-drive-out.
     python -m src.pi_replay --rate 10                    # real time, 10 Hz
     python -m src.pi_replay --rate 0                     # benchmark, as fast as possible
     python -m src.pi_replay --rate 0 --dataset-root datasets/KITTI   # live image metrics
+    python -m src.pi_replay --drives 2011_09_26_drive_0009_sync --inject gps:100-160 camera:220-280 imu:330-380
 """
 
 from __future__ import annotations
@@ -27,6 +28,47 @@ from .online_camsf import OnlineCAMSF, fit_bounds
 from .quality_metrics import CameraQualityMetrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FAULT_SENSORS = ("gps", "camera", "imu")
+IMU_NOISE_COLUMNS = ("ax", "ay", "az", "wx", "wy", "wz")
+
+
+def parse_faults(specs: Iterable[str]) -> dict[str, list[tuple[int, int]]]:
+    """Parse ``sensor:start-end`` (inclusive frames), e.g. ``gps:100-160``."""
+
+    faults: dict[str, list[tuple[int, int]]] = {name: [] for name in FAULT_SENSORS}
+    for spec in specs:
+        try:
+            sensor, span = spec.split(":")
+            start, end = (int(v) for v in span.split("-"))
+        except ValueError:
+            raise ValueError(f"Bad --inject value {spec!r}; expected sensor:start-end") from None
+        if sensor not in faults or start > end or start < 0:
+            raise ValueError(f"Bad --inject value {spec!r}; sensor must be one of {FAULT_SENSORS}")
+        faults[sensor].append((start, end))
+    return faults
+
+
+def _active(faults: dict[str, list[tuple[int, int]]], sensor: str, frame: int) -> bool:
+    return any(start <= frame <= end for start, end in faults.get(sensor, ()))
+
+
+def degrade_image(gray: np.ndarray) -> np.ndarray:
+    """Simulated camera fault: heavy defocus plus low light."""
+
+    return cv2.convertScaleAbs(cv2.GaussianBlur(gray, (31, 31), 0), alpha=0.25)
+
+
+def degrade_camera_metrics(metrics: dict) -> dict:
+    """CSV-only replay: apply the effect degrade_image has on each metric."""
+
+    m = dict(metrics)
+    m["Brightness"] *= 0.25
+    m["Contrast"] *= 0.10
+    m["Blur"] *= 0.001
+    m["Edge Density"] = 0.0
+    m["Entropy"] *= 0.6
+    m["Noise"] *= 0.05
+    return m
 
 
 def cpu_temperature_c() -> float | None:
@@ -44,6 +86,8 @@ def replay_drive(
     train_drives: list[str],
     rate_hz: float,
     dataset_root: Path | None,
+    faults: dict[str, list[tuple[int, int]]] | None = None,
+    seed: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     oxts_df = pd.read_csv(results_dir / f"degraded_oxts_{drive}.csv")
     schedule = pd.read_csv(results_dir / f"gps_degradation_schedule_{drive}.csv")
@@ -57,6 +101,8 @@ def replay_drive(
         if not image_dir.is_dir():
             raise FileNotFoundError(f"KITTI images not found: {image_dir}")
     metric_calculator = CameraQualityMetrics()
+    faults = faults or {}
+    rng = np.random.default_rng(seed)
 
     camsf = OnlineCAMSF(fit_bounds(results_dir, train_drives))
     oxts_rows = oxts_df.to_dict("records")
@@ -65,25 +111,38 @@ def replay_drive(
     trajectory, latency = [], []
 
     for frame, oxts in enumerate(oxts_rows):
+        row = schedule.iloc[frame]
+        gps_available = bool(row["GPS Available"])
+        cam_fault = _active(faults, "camera", frame)
+        if _active(faults, "gps", frame):  # same convention as the seeded outages
+            oxts = {**oxts, "numsats": 0.0, "pos_accuracy": 999.0}
+            gps_available = False
+        if _active(faults, "imu", frame):
+            oxts = dict(oxts)
+            for column in IMU_NOISE_COLUMNS:
+                oxts[column] += rng.normal(0.0, 2.0)
+            oxts["wu"] += rng.normal(0.0, 0.05)  # corrupts the EKF yaw-rate input too
+
         t0 = time.perf_counter()
         if image_dir is not None:
             gray = cv2.imread(str(image_dir / f"{frame:010d}.png"), cv2.IMREAD_GRAYSCALE)
             if gray is None:
                 raise FileNotFoundError(f"Could not read frame {frame} of {drive}")
-            metrics = metric_calculator.compute(gray)
+            metrics = metric_calculator.compute(degrade_image(gray) if cam_fault else gray)
         else:
             metrics = cam_csv.iloc[frame].to_dict()
+            if cam_fault:
+                metrics = degrade_camera_metrics(metrics)
         t1 = time.perf_counter()
         cam_conf = camsf.camera_confidence(metrics)
         gps_conf, imu_conf = camsf.gps_imu_confidence(oxts)
         t2 = time.perf_counter()
         weights = camsf.weights({"Camera": cam_conf, "GPS": gps_conf, "IMU": imu_conf})
         t3 = time.perf_counter()
-        row = schedule.iloc[frame]
         state = camsf.ekf_step(
             oxts,
             (float(row["X Fix (m)"]), float(row["Y Fix (m)"])),
-            bool(row["GPS Available"]),
+            gps_available,
             weights,
         )
         t4 = time.perf_counter()
@@ -94,6 +153,7 @@ def replay_drive(
             "Camera Confidence": cam_conf, "GPS Confidence": gps_conf, "IMU Confidence": imu_conf,
             "Camera Weight": weights["Camera"], "GPS Weight": weights["GPS"], "IMU Weight": weights["IMU"],
             "GPS State": row["GPS State"], "Online Position Error (m)": error,
+            **{f"{s.upper()} Fault": _active(faults, s, frame) for s in FAULT_SENSORS},
         })
         total_ms = (t4 - t0) * 1000.0
         latency.append({
@@ -115,6 +175,33 @@ def replay_drive(
                 next_tick = time.perf_counter()
 
     return pd.DataFrame(trajectory), pd.DataFrame(latency)
+
+
+def plot_fault_response(traj: pd.DataFrame, faults: dict, drive: str, path: Path) -> Path:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    colors = {"camera": "tab:orange", "gps": "tab:blue", "imu": "tab:green"}
+    fig, (ax_w, ax_e) = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    for name in ("Camera", "GPS", "IMU"):
+        ax_w.plot(traj["Frame"], traj[f"{name} Weight"], label=f"{name} weight", color=colors[name.lower()])
+    ax_e.plot(traj["Frame"], traj["Online Position Error (m)"], color="black", label="Online position error")
+    for sensor, spans in faults.items():
+        for i, (start, end) in enumerate(spans):
+            for ax in (ax_w, ax_e):
+                ax.axvspan(start, end, color=colors[sensor], alpha=0.15,
+                           label=f"{sensor.upper()} fault" if ax is ax_w and i == 0 else None)
+    ax_w.set_ylabel("Adaptive weight")
+    ax_w.legend(loc="upper right", fontsize=8, ncol=2)
+    ax_e.set_ylabel("Error (m)")
+    ax_e.set_xlabel("Frame (10 Hz)")
+    ax_w.set_title(f"Injected sensor faults - {drive}")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
 
 
 def summarise(drive: str, traj: pd.DataFrame, lat: pd.DataFrame, results_dir: Path) -> dict:
@@ -143,11 +230,14 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset-root", type=Path, default=None,
                         help="KITTI root; if given, camera metrics are computed live from the images.")
     parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--inject", nargs="+", default=[], metavar="SENSOR:START-END",
+                        help="Inject faults, e.g. gps:100-160 camera:220-280 imu:330-380")
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
+    faults = parse_faults(args.inject)
     output_dir = args.output_dir or args.results_dir / "realtime"
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Platform: {platform.machine()} | {platform.platform()} | CPU temp: {cpu_temperature_c()} C")
@@ -155,9 +245,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     rows = []
     for drive in args.drives:
         train = [d for d in DEFAULT_DRIVES if d != drive]  # leave-one-drive-out bounds
-        traj, lat = replay_drive(drive, args.results_dir, train, args.rate, args.dataset_root)
+        traj, lat = replay_drive(drive, args.results_dir, train, args.rate, args.dataset_root, faults)
         traj.to_csv(output_dir / f"online_trajectory_{drive}.csv", index=False)
         lat.to_csv(output_dir / f"online_latency_{drive}.csv", index=False)
+        if args.inject:
+            fig = plot_fault_response(traj, faults, drive, output_dir / f"fault_response_{drive}.png")
+            print(f"Fault response figure -> {fig}")
         row = summarise(drive, traj, lat, args.results_dir)
         rows.append(row)
         print(f"{drive}: online RMSE {row['Online RMSE (m)']:.2f} m "
