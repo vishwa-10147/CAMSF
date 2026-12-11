@@ -70,7 +70,7 @@ def test_dashboard_serves_state_and_toggles_faults():
     from src.pi_dashboard import DashboardState, make_handler, replay_forever
 
     state = DashboardState()
-    threading.Thread(target=replay_forever, args=(state, [DRIVE], RESULTS, None, 0), daemon=True).start()
+    threading.Thread(target=replay_forever, args=(state, [DRIVE], RESULTS, None, 100), daemon=True).start()  # 100 Hz: no restart within the wait
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
