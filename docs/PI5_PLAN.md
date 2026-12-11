@@ -56,9 +56,18 @@ because a frozen position looks "perfectly stable" to the stability metrics.
 Worth discussing in the report (and a candidate fix: force GPS confidence to 0
 when there is no fix).
 
-### Phase 4 — Live dashboard
-Small Streamlit/Flask page served by the Pi: trajectory (online vs GPS vs GT),
-the three weights, SCI. Viewable from laptop/phone on the same Wi-Fi.
+### Phase 4 — Live dashboard (done in code: `pi_dashboard.py`)
+A web page served by the Pi (Python standard library only, no internet needed):
+live trajectory (ground truth, GPS fixes, CAMSF estimate), the three adaptive
+weights, the position error, CPU temperature and ms/frame, plus buttons that
+inject a GPS outage, camera blur or IMU noise while it runs. Loops over the drives.
+
+```bash
+python -m src.pi_dashboard          # open http://raspberrypi.local:8000 on phone/laptop
+python -m src.pi_dashboard --dataset-root datasets/KITTI --drives 2011_09_26_drive_0001_sync
+```
+
+No login: use it only on your own Wi-Fi or phone hotspot.
 **Deliverable:** demo for the viva.
 
 ### Phase 5 — Real sensors at zero cost (optional)

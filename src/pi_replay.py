@@ -17,7 +17,7 @@ import argparse
 import platform
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Iterator
 
 import cv2
 import numpy as np
@@ -89,6 +89,23 @@ def replay_drive(
     faults: dict[str, list[tuple[int, int]]] | None = None,
     seed: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    faults = faults or {}
+    rows = list(replay_frames(drive, results_dir, train_drives, rate_hz, dataset_root,
+                              lambda sensor, frame: _active(faults, sensor, frame), seed))
+    return pd.DataFrame([r[0] for r in rows]), pd.DataFrame([r[1] for r in rows])
+
+
+def replay_frames(
+    drive: str,
+    results_dir: Path,
+    train_drives: list[str],
+    rate_hz: float,
+    dataset_root: Path | None,
+    is_faulty: Callable[[str, int], bool] = lambda sensor, frame: False,
+    seed: int = 0,
+) -> Iterator[tuple[dict, dict]]:
+    """Yield (trajectory row, latency row) per frame, paced at ``rate_hz``."""
+
     oxts_df = pd.read_csv(results_dir / f"degraded_oxts_{drive}.csv")
     schedule = pd.read_csv(results_dir / f"gps_degradation_schedule_{drive}.csv")
     cam_csv = pd.read_csv(results_dir / f"camera_quality_metrics_{drive}.csv")
@@ -101,23 +118,22 @@ def replay_drive(
         if not image_dir.is_dir():
             raise FileNotFoundError(f"KITTI images not found: {image_dir}")
     metric_calculator = CameraQualityMetrics()
-    faults = faults or {}
     rng = np.random.default_rng(seed)
 
     camsf = OnlineCAMSF(fit_bounds(results_dir, train_drives))
     oxts_rows = oxts_df.to_dict("records")
     period = 1.0 / rate_hz if rate_hz > 0 else 0.0
     next_tick = time.perf_counter()
-    trajectory, latency = [], []
 
     for frame, oxts in enumerate(oxts_rows):
         row = schedule.iloc[frame]
         gps_available = bool(row["GPS Available"])
-        cam_fault = _active(faults, "camera", frame)
-        if _active(faults, "gps", frame):  # same convention as the seeded outages
+        active = {s: is_faulty(s, frame) for s in FAULT_SENSORS}  # read once: may be toggled live
+        cam_fault = active["camera"]
+        if active["gps"]:  # same convention as the seeded outages
             oxts = {**oxts, "numsats": 0.0, "pos_accuracy": 999.0}
             gps_available = False
-        if _active(faults, "imu", frame):
+        if active["imu"]:
             oxts = dict(oxts)
             for column in IMU_NOISE_COLUMNS:
                 oxts[column] += rng.normal(0.0, 2.0)
@@ -148,15 +164,18 @@ def replay_drive(
         t4 = time.perf_counter()
 
         error = float(np.hypot(state[0] - row["X GT (m)"], state[1] - row["Y GT (m)"]))
-        trajectory.append({
+        traj_row = {
             "Frame": frame, "X Online": state[0], "Y Online": state[1],
+            "X GT (m)": float(row["X GT (m)"]), "Y GT (m)": float(row["Y GT (m)"]),
+            "X Fix (m)": float(row["X Fix (m)"]), "Y Fix (m)": float(row["Y Fix (m)"]),
+            "GPS Available": gps_available,
             "Camera Confidence": cam_conf, "GPS Confidence": gps_conf, "IMU Confidence": imu_conf,
             "Camera Weight": weights["Camera"], "GPS Weight": weights["GPS"], "IMU Weight": weights["IMU"],
             "GPS State": row["GPS State"], "Online Position Error (m)": error,
-            **{f"{s.upper()} Fault": _active(faults, s, frame) for s in FAULT_SENSORS},
-        })
+            **{f"{s.upper()} Fault": active[s] for s in FAULT_SENSORS},
+        }
         total_ms = (t4 - t0) * 1000.0
-        latency.append({
+        lat_row = {
             "Frame": frame,
             "Camera Metrics (ms)": (t1 - t0) * 1000.0,
             "Quality+Confidence (ms)": (t2 - t1) * 1000.0,
@@ -164,7 +183,8 @@ def replay_drive(
             "EKF (ms)": (t4 - t3) * 1000.0,
             "Total (ms)": total_ms,
             "Deadline Miss": bool(period and total_ms > period * 1000.0),
-        })
+        }
+        yield traj_row, lat_row
 
         if period:
             next_tick += period
@@ -173,8 +193,6 @@ def replay_drive(
                 time.sleep(sleep)
             else:  # fell behind: resync instead of bursting to catch up
                 next_tick = time.perf_counter()
-
-    return pd.DataFrame(trajectory), pd.DataFrame(latency)
 
 
 def plot_fault_response(traj: pd.DataFrame, faults: dict, drive: str, path: Path) -> Path:

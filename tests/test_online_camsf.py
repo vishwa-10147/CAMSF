@@ -58,3 +58,29 @@ def test_injected_faults_lower_the_faulty_sensor_weight():
     assert faulty.loc[25:60, "Camera Weight"].mean() < 0.5 * clean.loc[25:60, "Camera Weight"].mean()
     assert faulty.loc[75:100, "IMU Weight"].mean() < 0.5 * clean.loc[75:100, "IMU Weight"].mean()
     assert faulty["CAMERA Fault"].sum() == 41
+
+
+def test_dashboard_serves_state_and_toggles_faults():
+    import json
+    import threading
+    import time
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from src.pi_dashboard import DashboardState, make_handler, replay_forever
+
+    state = DashboardState()
+    threading.Thread(target=replay_forever, args=(state, [DRIVE], RESULTS, None, 0), daemon=True).start()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        time.sleep(0.5)
+        assert b"CAMSF" in urllib.request.urlopen(base + "/").read()
+        snap = json.load(urllib.request.urlopen(base + "/state?run=0&since=0"))
+        assert snap["drive"] == DRIVE and snap["rows"]
+        req = urllib.request.Request(base + "/fault/gps", method="POST")
+        assert json.load(urllib.request.urlopen(req))["gps"] is True
+        assert state.is_faulty("gps", 0)
+    finally:
+        server.shutdown()
