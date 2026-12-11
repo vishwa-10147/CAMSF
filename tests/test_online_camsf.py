@@ -1,0 +1,49 @@
+"""Checks for the causal online CAMSF. Run: python -m pytest tests -q"""
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.camera_quality import DEFAULT_DRIVES
+from src.pi_replay import replay_drive
+
+RESULTS = Path(__file__).resolve().parents[1] / "results"
+DRIVE = "2011_09_26_drive_0001_sync"
+TRAIN = [d for d in DEFAULT_DRIVES if d != DRIVE]
+
+
+def test_outputs_do_not_depend_on_future_frames(tmp_path):
+    """Corrupting frames >= k must not change any output before frame k."""
+
+    for name in ("degraded_oxts", "gps_degradation_schedule", "camera_quality_metrics",
+                 "adaptive_sensor_weights", "fusion_trajectory"):
+        for d in DEFAULT_DRIVES:
+            src = RESULTS / f"{name}_{d}.csv"
+            (tmp_path / src.name).write_bytes(src.read_bytes())
+
+    k = 50
+    oxts = pd.read_csv(tmp_path / f"degraded_oxts_{DRIVE}.csv")
+    oxts.loc[k:, ["lat", "lon", "vf", "wu", "numsats", "pos_accuracy"]] *= 1.5
+    oxts.to_csv(tmp_path / f"degraded_oxts_{DRIVE}.csv", index=False)
+    cam = pd.read_csv(tmp_path / f"camera_quality_metrics_{DRIVE}.csv")
+    cam.loc[k:, "Blur"] = 0.0
+    cam.to_csv(tmp_path / f"camera_quality_metrics_{DRIVE}.csv", index=False)
+
+    original, _ = replay_drive(DRIVE, RESULTS, TRAIN, 0, None)
+    corrupted, _ = replay_drive(DRIVE, tmp_path, TRAIN, 0, None)
+    cols = ["X Online", "Y Online", "Camera Weight", "GPS Weight", "IMU Weight"]
+    np.testing.assert_allclose(original.loc[: k - 1, cols], corrupted.loc[: k - 1, cols])
+    assert not np.allclose(original.loc[k:, cols], corrupted.loc[k:, cols])
+
+
+def test_weights_are_valid_and_online_beats_fixed_noise_baseline():
+    traj, lat = replay_drive(DRIVE, RESULTS, TRAIN, 0, None)
+    w = traj[["Camera Weight", "GPS Weight", "IMU Weight"]]
+    assert ((w >= 0) & (w <= 1)).all().all()
+    np.testing.assert_allclose(w.sum(axis=1), 1.0)
+
+    offline = pd.read_csv(RESULTS / f"fusion_trajectory_{DRIVE}.csv")
+    rmse = lambda s: np.sqrt(np.mean(np.square(s)))  # noqa: E731
+    assert rmse(traj["Online Position Error (m)"]) < rmse(offline["Baseline Position Error (m)"])
+    assert (lat["Total (ms)"] < 100).all()  # 10 Hz budget on any desktop-class CPU

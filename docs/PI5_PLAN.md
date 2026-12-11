@@ -1,0 +1,124 @@
+# CAMSF on Raspberry Pi 5 — Plan
+
+Goal: show that CAMSF runs **causally and in real time on a low-cost embedded board**,
+using only a Raspberry Pi 5 (no extra sensors). This becomes a new
+"Embedded Deployment" chapter of the project report.
+
+## Why the offline pipeline cannot run live as-is
+
+The offline stages normalise each metric with statistics of the **whole drive**
+(future frames included):
+
+| Stage | Offline (non-causal) | Online replacement |
+|---|---|---|
+| Camera confidence (`confidence_metrics.normalize`) | per-drive min/max | fixed bounds (1st/99th percentile) fitted on training drives, clipped to [0, 1] |
+| GPS position stability (`gps_quality`) | per-drive mean step distance | running (expanding) mean |
+| Satellite quality | per-drive max `numsats` | running max |
+| Position accuracy score | per-drive min/max | fixed training bounds |
+| Velocity accuracy score | per-drive median/MAD | fixed training median/MAD |
+| First-order changes (`np.diff` + back-fill of frame 0) | frame 0 copies frame 1's change | frame 0 change = 0 |
+| Weight stability (`adaptive_weights`) | pandas rolling std, then per-drive min/max | 5-frame deque std, fixed training max |
+
+Bounds are fitted **leave-one-drive-out**: when drive *k* is replayed, its own
+statistics are never used. The EKF (`AdaptiveEKF.step`) is already causal and
+is reused unchanged.
+
+## Phases
+
+### Phase 1 — Benchmark on the Pi (done in code: `pi_replay.py --rate 0`)
+Run every drive as fast as possible and record per-stage latency
+(camera metrics, quality+confidence, weights, EKF), mean/p95/max ms per frame,
+CPU temperature. Compare laptop vs Pi 5.
+**Deliverable:** latency table + "frames per second" for each platform.
+
+### Phase 2 — Real-time causal replay (done in code: `online_camsf.py`, `pi_replay.py`)
+Feed KITTI one frame every 100 ms (10 Hz, the OXTS rate). Report deadline misses
+and the **online RMSE** next to the offline adaptive / fixed-noise baseline RMSE.
+**Deliverable:** table "offline vs online RMSE per drive" + real-time factor.
+
+### Phase 3 — Live fault injection
+While replaying, inject faults (GPS outage, camera blur/darkness, IMU noise)
+from the keyboard or CLI, and log how the weights react.
+**Deliverable:** figure showing weights shifting at injection time.
+
+### Phase 4 — Live dashboard
+Small Streamlit/Flask page served by the Pi: trajectory (online vs GPS vs GT),
+the three weights, SCI. Viewable from laptop/phone on the same Wi-Fi.
+**Deliverable:** demo for the viva.
+
+### Phase 5 — Real sensors at zero cost (optional)
+Phone as the sensor head: *Sensor Logger* (GPS + IMU stream) and *IP Webcam*
+(camera) over Wi-Fi into the same `OnlineCAMSF.step()` interface.
+Uses the saved training bounds. No ground truth, so evaluate qualitatively
+(weights drop when GPS is covered / camera is blocked).
+
+### Phase 6 — On-device reliability prediction (optional)
+Load the trained Random-Forest model on the Pi and predict the expected
+localization error per frame; report inference latency. Requires the same
+scikit-learn version on both machines.
+
+## Pi 5 setup
+
+```bash
+# Raspberry Pi OS 64-bit (Bookworm)
+sudo apt install -y python3-venv
+python3 -m venv ~/camsf-venv && source ~/camsf-venv/bin/activate
+pip install numpy pandas opencv-python-headless scikit-learn joblib matplotlib pytest
+git clone https://github.com/vishwa-10147/CAMSF.git && cd CAMSF
+```
+
+KITTI images are optional. Without them, the replay uses the camera metrics
+already stored in `results/camera_quality_metrics_<drive>.csv`; with them
+(`--dataset-root datasets/KITTI`) it computes the metrics live from each PNG,
+which is the realistic load.
+
+## Running
+
+```bash
+# Phase 2: real-time replay of one drive at 10 Hz
+python -m src.pi_replay --drives 2011_09_26_drive_0001_sync --rate 10
+
+# Phase 1: benchmark all drives, as fast as possible
+python -m src.pi_replay --rate 0
+
+# Same, computing camera metrics from the KITTI images
+python -m src.pi_replay --rate 0 --dataset-root datasets/KITTI
+```
+
+Outputs go to `results/realtime/`:
+`online_trajectory_<drive>.csv`, `online_latency_<drive>.csv`, `online_summary.csv`.
+
+## First results (development PC, x86-64, metrics from CSV)
+
+Leave-one-drive-out bounds, all 9 drives, 2,472 frames:
+
+| Drive | Online (causal) RMSE | Offline adaptive RMSE | Fixed-noise baseline RMSE |
+|:--:|:--:|:--:|:--:|
+| 0001 | **2.44** | 2.48 | 2.95 |
+| 0002 | 4.51 | **4.48** | 4.62 |
+| 0005 | 2.54 | **2.53** | 2.61 |
+| 0009 | **2.72** | **2.72** | 2.75 |
+| 0011 | 2.30 | **2.28** | 2.36 |
+| 0015 | 3.12 | **3.09** | 3.15 |
+| 0018 | **1.77** | 1.85 | 1.87 |
+| 0020 | **2.54** | 2.55 | 2.63 |
+| 0022 | **3.26** | 3.28 | 3.27 |
+| **Pooled** | **2.88** | 2.89 | 2.94 |
+
+- The causal version loses nothing against the offline one and beats the
+  fixed-noise baseline on all 9 drives.
+- Online weights track the offline weights closely (drive 0009 correlation:
+  GPS 0.97, IMU 0.95, camera 0.83).
+- Fusion-only latency is about 0.25 ms per frame. Computing the camera metrics
+  from a 1242×375 frame adds about 9 ms on the PC. Measure both on the Pi 5;
+  the 10 Hz budget is 100 ms.
+- `tests/test_online_camsf.py` proves causality: corrupting frames ≥ k leaves
+  every output before k unchanged.
+
+## What to put in the report
+
+1. Table: per-stage latency (mean / p95 ms) on laptop vs Pi 5.
+2. Table: offline adaptive RMSE vs online (causal) RMSE vs fixed-noise baseline.
+3. Statement of the causal changes above (a methodological improvement:
+   the offline framework used future frames for normalisation).
+4. Phase 3 figure and Phase 4 screenshot, if completed.

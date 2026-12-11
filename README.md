@@ -269,6 +269,17 @@ The evaluation was corrected so that its numbers are not inflated:
 
 ---
 
+## Real-time / Raspberry Pi 5
+
+A causal, frame-by-frame version of CAMSF (`src/online_camsf.py`) and a 10 Hz
+replay/benchmark (`src/pi_replay.py`) target the Raspberry Pi 5. See
+[docs/PI5_PLAN.md](docs/PI5_PLAN.md) for the plan, setup and first results.
+
+```bash
+python -m src.pi_replay --rate 10   # real-time replay
+python -m src.pi_replay --rate 0    # latency benchmark
+```
+
 ## Limitations and future work
 
 **Limitations**
