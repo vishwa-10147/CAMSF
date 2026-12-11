@@ -70,11 +70,31 @@ python -m src.pi_dashboard --dataset-root datasets/KITTI --drives 2011_09_26_dri
 No login: use it only on your own Wi-Fi or phone hotspot.
 **Deliverable:** demo for the viva.
 
-### Phase 5 — Real sensors at zero cost (optional)
-Phone as the sensor head: *Sensor Logger* (GPS + IMU stream) and *IP Webcam*
-(camera) over Wi-Fi into the same `OnlineCAMSF.step()` interface.
-Uses the saved training bounds. No ground truth, so evaluate qualitatively
-(weights drop when GPS is covered / camera is blocked).
+### Phase 5 — Phone as the sensor head (done in code: `phone_live.py`)
+The phone streams GPS + IMU to the Pi with **Sensor Logger** (HTTP push) and,
+optionally, video with an IP-camera app (e.g. *IP Webcam* on Android). The Pi
+maps them onto the KITTI OXTS fields, runs the causal CAMSF at 10 Hz and serves
+the same dashboard (fault buttons work too).
+
+1. Phone and Pi on the same Wi-Fi / hotspot. On the Pi: `hostname -I`.
+2. Pi: `python -m src.phone_live` (add `--camera-url http://<phone-ip>:8080/video` for video).
+3. Sensor Logger → Settings → Data Streaming → HTTP Push → URL
+   `http://<pi-ip>:8765/data`, tap *Test Pushing* (expect 200). Enable
+   Accelerometer, Gyroscope, Location; start a recording.
+4. Lay the phone **flat, screen up** (gyro z = yaw rate). Open
+   `http://raspberrypi.local:8765` on the laptop.
+
+Field mapping and honest limits:
+- `yaw = 90° − bearing` (OXTS: east, counter-clockwise), `vn/ve` from speed and bearing,
+  `wu` = gyro z, `pos_accuracy` = horizontalAccuracy (999 when no fix in 2 s).
+- No satellite count from phones → constant 8 while a fix is fresh, 0 otherwise.
+- Phone `speedAccuracy` (~1 m/s) is not on KITTI's RTK scale (~0.03 m/s) → neutral value.
+- During a GPS loss the last speed is held and the gyro steers (dead-reckoning).
+- No camera → camera confidence fixed at 0.5.
+- The EKF step is set to the loop period (1/rate), unlike KITTI replay (always 0.1 s).
+- No ground truth: the grey line on the dashboard is the raw phone GPS, so evaluate
+  qualitatively (cover the phone's camera, tap *Cut GPS*, walk around a building).
+Simulated check (20 m circle, 5 m/s, 2 s GPS cut): estimate stays within 0.13 m.
 
 ### Phase 6 — On-device reliability prediction (done in code: `--predict`)
 `OnlineCAMSF` now records all 37 model features each frame (same names as the

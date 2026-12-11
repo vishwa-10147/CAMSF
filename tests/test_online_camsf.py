@@ -86,3 +86,61 @@ def test_dashboard_serves_state_and_toggles_faults():
         assert state.is_faulty("gps", 0)
     finally:
         server.shutdown()
+
+
+def test_phone_bridge_tracks_pushed_gps_and_detects_loss():
+    """Simulate Sensor Logger pushing a 20 m-radius circle at 5 m/s over HTTP."""
+
+    import json
+    import math
+    import threading
+    import time
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from src.adaptive_ekf import AdaptiveEKFConfig
+    from src.online_camsf import OnlineCAMSF, fit_bounds
+    from src.phone_live import PhoneSensors, make_phone_handler, run_loop
+    from src.pi_dashboard import DashboardState
+
+    state, sensors = DashboardState(), PhoneSensors()
+    camsf = OnlineCAMSF(fit_bounds(RESULTS, list(DEFAULT_DRIVES)), AdaptiveEKFConfig(dt=1 / 50))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_phone_handler(state, sensors))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/data"
+
+    def push(t):
+        theta = 0.25 * t  # rad; 5 m/s on a 20 m circle
+        lat = 17.4 + math.degrees(20 * math.sin(theta) / 6_371_000)
+        lon = 78.4 + math.degrees(20 * (1 - math.cos(theta)) / (6_371_000 * math.cos(math.radians(17.4))))
+        bearing = (90 - math.degrees(theta)) % 360  # heading CCW from east -> compass bearing
+        body = {"messageId": 1, "sessionId": "s", "deviceId": "d", "payload": [
+            {"name": "location", "time": 0, "values": {"latitude": lat, "longitude": lon, "speed": 5.0,
+             "bearing": bearing, "altitude": 500, "horizontalAccuracy": 4.0}},
+            {"name": "gyroscope", "time": 0, "values": {"x": 0.0, "y": 0.0, "z": 0.25}},
+            {"name": "accelerometer", "time": 0, "values": {"x": 0.0, "y": 0.0, "z": 9.8}},
+            {"name": "barometer", "time": 0, "values": {"pressure": 1000}},  # ignored
+        ]}
+        req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req))
+
+    try:
+        assert push(0)["readings"] == 3
+        threading.Thread(target=run_loop, args=(state, sensors, camsf, None, 50), daemon=True).start()
+        for i in range(1, 60):
+            push(i * 0.02)
+            time.sleep(0.02)
+        rows = list(state.rows)
+        assert len(rows) > 30 and all(r["ok"] for r in rows[5:])
+        last = rows[-1]
+        assert math.hypot(last["x"] - last["fx"], last["y"] - last["fy"]) < 3.0  # follows the GPS track
+        time.sleep(2.5)  # stop pushing -> fix goes stale
+        assert state.rows[-1]["ok"] is False
+        bad = urllib.request.Request(url, b"not json", {"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(bad)
+            raise AssertionError("malformed push accepted")
+        except urllib.error.HTTPError as err:
+            assert err.code == 400
+    finally:
+        server.shutdown()

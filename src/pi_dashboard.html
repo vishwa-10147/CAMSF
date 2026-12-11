@@ -136,14 +136,14 @@ function render(state) {
     (last && !last.ok ? ' · <span class="nofix">GPS: NO FIX</span>' : '');
   if (last) {
     sCam.textContent = last.wc.toFixed(2); sGps.textContent = last.wg.toFixed(2);
-    sImu.textContent = last.wi.toFixed(2); sErr.textContent = last.e.toFixed(2);
+    sImu.textContent = last.wi.toFixed(2); sErr.textContent = last.e == null ? '–' : last.e.toFixed(2);
   }
   document.querySelectorAll('button[data-sensor]').forEach(b => b.setAttribute('aria-pressed', state.faults[b.dataset.sensor]));
   drawTrajectory();
   drawSeries('weights', [['wc', C.cam], ['wg', C.gps], ['wi', C.imu]], 1);
   const hasPred = last && last.p != null;
   document.getElementById('predLegend').hidden = !hasPred;
-  const errMax = Math.max(5, ...rows.slice(-WINDOW).map(r => Math.max(r.e, r.p ?? 0)));
+  const errMax = Math.max(5, ...rows.slice(-WINDOW).map(r => Math.max(r.e ?? 0, r.p ?? 0)));
   drawSeries('error', hasPred ? [['e', C.est], ['p', C.pred]] : [['e', C.est]], Math.ceil(errMax));
 }
 

@@ -279,6 +279,7 @@ replay/benchmark (`src/pi_replay.py`) target the Raspberry Pi 5. See
 python -m src.pi_replay --rate 10   # real-time replay
 python -m src.pi_replay --rate 0    # latency benchmark
 python -m src.pi_dashboard          # live dashboard on http://raspberrypi.local:8765
+python -m src.phone_live            # phone (Sensor Logger) as the sensor head
 ```
 
 ## Limitations and future work
