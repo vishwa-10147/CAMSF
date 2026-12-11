@@ -153,8 +153,11 @@ All 9 drives, `--rate 0` (benchmark) and `--rate 10` (real time):
 - In real-time mode (`--rate 10`, drive 0001) the mean rises to 0.52 ms because the
   CPU down-clocks while idle between frames; still 0 deadline misses.
 - CPU temperature stayed around 54 °C.
-- Still to measure: camera metrics computed from the KITTI images on the Pi
-  (`--dataset-root`), the heaviest stage.
+- **Full live load** (camera metrics computed from each 1242×375 KITTI PNG,
+  `--dataset-root`, drive 0001, `--rate 10`): mean **25.6 ms**, p95 **30.3 ms**,
+  0 deadline misses, RMSE unchanged (2.44 m). That is about a quarter of the 100 ms
+  budget; image decoding and quality metrics dominate, fusion is ~1 % of it.
+  A 30 Hz camera (33 ms budget) would be too tight at p95 without downscaling.
 
 ## What to put in the report
 
