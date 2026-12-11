@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAMSF live — Raspberry Pi 5</title>
+<style>
+  :root { --bg:#0f1419; --panel:#182028; --line:#2a3540; --text:#e6edf3; --dim:#8b98a5;
+          --cam:#f0a23b; --gps:#4ea1ff; --imu:#46c37b; --gt:#8b98a5; --est:#ff5d73; --pred:#c792ea; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:6px 18px; align-items:baseline; }
+  h1 { font-size:17px; margin:0; font-weight:600; }
+  .meta { color:var(--dim); font-variant-numeric:tabular-nums; }
+  main { display:grid; gap:14px; padding:14px; grid-template-columns:1fr; max-width:1200px; margin:auto; }
+  @media (min-width:900px) { main { grid-template-columns:1.1fr 1fr; } .full { grid-column:1 / -1; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  h2 { font-size:13px; margin:0 0 8px; color:var(--dim); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  canvas { width:100%; display:block; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; margin-top:6px; color:var(--dim); font-size:12px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+  .buttons { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  button { font:inherit; font-weight:600; padding:14px 8px; border-radius:8px; border:2px solid var(--line);
+           background:#0f1419; color:var(--text); cursor:pointer; }
+  button[aria-pressed="true"] { background:#3a1219; border-color:var(--est); color:#ffd7dd; }
+  button:focus-visible { outline:3px solid var(--gps); outline-offset:2px; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-top:12px; }
+  .stat b { display:block; font-size:20px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--dim); font-size:12px; }
+  .nofix { color:var(--est); font-weight:700; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CAMSF — live confidence-driven fusion</h1>
+  <span class="meta" id="meta">connecting…</span>
+</header>
+<main>
+  <section>
+    <h2>Trajectory</h2>
+    <canvas id="traj" height="360" aria-label="Trajectory plot"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--gt)"></i>Ground truth</span>
+      <span><i style="background:var(--gps)"></i>GPS fix</span>
+      <span><i style="background:var(--est)"></i>CAMSF estimate</span>
+    </div>
+  </section>
+  <section>
+    <h2>Inject a fault</h2>
+    <div class="buttons">
+      <button data-sensor="gps" aria-pressed="false">Cut GPS</button>
+      <button data-sensor="camera" aria-pressed="false">Blur camera</button>
+      <button data-sensor="imu" aria-pressed="false">Noisy IMU</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="sCam">–</b><span>Camera weight</span></div>
+      <div class="stat"><b id="sGps">–</b><span>GPS weight</span></div>
+      <div class="stat"><b id="sImu">–</b><span>IMU weight</span></div>
+      <div class="stat"><b id="sErr">–</b><span>Error (m)</span></div>
+    </div>
+    <h2 style="margin-top:16px">Adaptive weights</h2>
+    <canvas id="weights" height="150" aria-label="Adaptive weights over time"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--cam)"></i>Camera</span>
+      <span><i style="background:var(--gps)"></i>GPS</span>
+      <span><i style="background:var(--imu)"></i>IMU</span>
+    </div>
+  </section>
+  <section class="full">
+    <h2>Position error vs ground truth (m)</h2>
+    <canvas id="error" height="140" aria-label="Position error over time"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--est)"></i>Actual error</span>
+      <span id="predLegend" hidden><i style="background:var(--pred)"></i>Predicted by Random Forest (on the Pi)</span>
+    </div>
+  </section>
+</main>
+<script>
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const C = { cam:css('--cam'), gps:css('--gps'), imu:css('--imu'), gt:css('--gt'), est:css('--est'), pred:css('--pred'), line:css('--line'), dim:css('--dim') };
+const WINDOW = 200;
+let rows = [], run = 0, next = 0, lastState = null;
+
+function setup(id) {
+  const cv = document.getElementById(id), dpr = window.devicePixelRatio || 1;
+  const h = +cv.getAttribute('height'), w = cv.clientWidth;
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + 'px';
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function drawTrajectory() {
+  const { ctx, w, h } = setup('traj');
+  if (!rows.length) return;
+  let xs = [], ys = [];
+  for (const r of rows) { xs.push(r.gx, r.x); ys.push(r.gy, r.y); }
+  const pad = 14, minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const s = Math.min((w - 2*pad) / Math.max(maxX - minX, 1), (h - 2*pad) / Math.max(maxY - minY, 1));
+  const ox = (w - s*(maxX - minX)) / 2, oy = (h - s*(maxY - minY)) / 2;
+  const X = x => ox + (x - minX) * s, Y = y => h - (oy + (y - minY) * s);
+  const path = (kx, ky, color, width) => {
+    ctx.beginPath(); rows.forEach((r, i) => i ? ctx.lineTo(X(r[kx]), Y(r[ky])) : ctx.moveTo(X(r[kx]), Y(r[ky])));
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
+  };
+  path('gx', 'gy', C.gt, 2);
+  ctx.fillStyle = C.gps;
+  for (const r of rows) if (r.ok) ctx.fillRect(X(r.fx) - 1.5, Y(r.fy) - 1.5, 3, 3);
+  path('x', 'y', C.est, 2.5);
+  const last = rows[rows.length - 1];
+  ctx.beginPath(); ctx.arc(X(last.x), Y(last.y), 5, 0, 7); ctx.fillStyle = C.est; ctx.fill();
+}
+
+function drawSeries(id, series, yMax) {
+  const { ctx, w, h } = setup(id);
+  const view = rows.slice(-WINDOW);
+  ctx.strokeStyle = C.line; ctx.lineWidth = 1;
+  for (const f of [0, .5, 1]) { ctx.beginPath(); ctx.moveTo(0, h - f*(h-6) - 3); ctx.lineTo(w, h - f*(h-6) - 3); ctx.stroke(); }
+  ctx.fillStyle = C.dim; ctx.font = '11px system-ui'; ctx.fillText(yMax.toFixed(yMax < 2 ? 1 : 0), 4, 12);
+  for (const [key, color] of series) {
+    ctx.beginPath();
+    view.forEach((r, i) => {
+      if (r[key] == null) return;
+      const px = (i / (WINDOW - 1)) * w, py = h - 3 - Math.min(r[key] / yMax, 1) * (h - 6);
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    });
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+  }
+}
+
+function render(state) {
+  const last = rows[rows.length - 1];
+  const temp = state.temp_c == null ? '' : ` · CPU ${state.temp_c.toFixed(1)} °C`;
+  document.getElementById('meta').innerHTML =
+    `${state.drive} · frame ${last ? last.f : 0} · ${state.latency_ms} ms/frame${temp}` +
+    (last && !last.ok ? ' · <span class="nofix">GPS: NO FIX</span>' : '');
+  if (last) {
+    sCam.textContent = last.wc.toFixed(2); sGps.textContent = last.wg.toFixed(2);
+    sImu.textContent = last.wi.toFixed(2); sErr.textContent = last.e == null ? '–' : last.e.toFixed(2);
+  }
+  document.querySelectorAll('button[data-sensor]').forEach(b => b.setAttribute('aria-pressed', state.faults[b.dataset.sensor]));
+  drawTrajectory();
+  drawSeries('weights', [['wc', C.cam], ['wg', C.gps], ['wi', C.imu]], 1);
+  const hasPred = last && last.p != null;
+  document.getElementById('predLegend').hidden = !hasPred;
+  const errMax = Math.max(5, ...rows.slice(-WINDOW).map(r => Math.max(r.e ?? 0, r.p ?? 0)));
+  drawSeries('error', hasPred ? [['e', C.est], ['p', C.pred]] : [['e', C.est]], Math.ceil(errMax));
+}
+
+async function poll() {
+  try {
+    const state = await (await fetch(`/state?run=${run}&since=${next}`)).json();
+    if (state.run !== run) rows = [];
+    rows = rows.concat(state.rows); run = state.run; next = state.next;
+    lastState = state; render(state);
+  } catch (e) { document.getElementById('meta').textContent = 'connection lost — retrying…'; }
+  setTimeout(poll, 200);
+}
+
+document.querySelectorAll('button[data-sensor]').forEach(b => b.addEventListener('click', async () => {
+  const faults = await (await fetch('/fault/' + b.dataset.sensor, { method: 'POST' })).json();
+  b.setAttribute('aria-pressed', faults[b.dataset.sensor]);
+}));
+window.addEventListener('resize', () => lastState && render(lastState));
+poll();
+</script>
+</body>
+</html>
