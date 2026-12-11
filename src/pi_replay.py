@@ -77,9 +77,20 @@ def load_error_model(path: Path) -> dict:
 
     import joblib
 
+    import sklearn
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # sklearn patch-version mismatch warning
-        bundle = joblib.load(path)
+        try:
+            bundle = joblib.load(path)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise SystemExit(
+                f"Could not load {path} with scikit-learn {sklearn.__version__}: the model was saved "
+                "with a different version (1.9.0 for the committed model).\n"
+                "Fix: pip install 'scikit-learn==1.9.0', or retrain here with\n"
+                "  python -m src.ml_drive_holdout --model-output models/pi_model.joblib\n"
+                "and pass --model models/pi_model.joblib"
+            ) from exc
     bundle["model"].n_jobs = 1  # thread start-up costs more than one row of work
     return bundle
 
