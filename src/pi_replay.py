@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import platform
 import time
+import warnings
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -71,6 +72,25 @@ def degrade_camera_metrics(metrics: dict) -> dict:
     return m
 
 
+def load_error_model(path: Path) -> dict:
+    """Load the saved reliability model for single-frame inference."""
+
+    import joblib
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # sklearn patch-version mismatch warning
+        bundle = joblib.load(path)
+    bundle["model"].n_jobs = 1  # thread start-up costs more than one row of work
+    return bundle
+
+
+def predict_error(bundle: dict, features: dict) -> float:
+    x = np.array([[features[name] for name in bundle["feature_names"]]], dtype=float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # model was fitted with column names; a bare array is fine
+        return float(bundle["model"].predict(x)[0])
+
+
 def cpu_temperature_c() -> float | None:
     """Pi/Linux SoC temperature, or None elsewhere."""
 
@@ -88,10 +108,12 @@ def replay_drive(
     dataset_root: Path | None,
     faults: dict[str, list[tuple[int, int]]] | None = None,
     seed: int = 0,
+    error_model: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     faults = faults or {}
     rows = list(replay_frames(drive, results_dir, train_drives, rate_hz, dataset_root,
-                              lambda sensor, frame: _active(faults, sensor, frame), seed))
+                              lambda sensor, frame: _active(faults, sensor, frame), seed,
+                              error_model))
     return pd.DataFrame([r[0] for r in rows]), pd.DataFrame([r[1] for r in rows])
 
 
@@ -103,6 +125,7 @@ def replay_frames(
     dataset_root: Path | None,
     is_faulty: Callable[[str, int], bool] = lambda sensor, frame: False,
     seed: int = 0,
+    error_model: dict | None = None,
 ) -> Iterator[tuple[dict, dict]]:
     """Yield (trajectory row, latency row) per frame, paced at ``rate_hz``."""
 
@@ -162,6 +185,8 @@ def replay_frames(
             weights,
         )
         t4 = time.perf_counter()
+        predicted = predict_error(error_model, camsf.features) if error_model else float("nan")
+        t5 = time.perf_counter()
 
         error = float(np.hypot(state[0] - row["X GT (m)"], state[1] - row["Y GT (m)"]))
         traj_row = {
@@ -172,15 +197,17 @@ def replay_frames(
             "Camera Confidence": cam_conf, "GPS Confidence": gps_conf, "IMU Confidence": imu_conf,
             "Camera Weight": weights["Camera"], "GPS Weight": weights["GPS"], "IMU Weight": weights["IMU"],
             "GPS State": row["GPS State"], "Online Position Error (m)": error,
+            "Predicted Error (m)": predicted,
             **{f"{s.upper()} Fault": active[s] for s in FAULT_SENSORS},
         }
-        total_ms = (t4 - t0) * 1000.0
+        total_ms = (t5 - t0) * 1000.0
         lat_row = {
             "Frame": frame,
             "Camera Metrics (ms)": (t1 - t0) * 1000.0,
             "Quality+Confidence (ms)": (t2 - t1) * 1000.0,
             "Weights (ms)": (t3 - t2) * 1000.0,
             "EKF (ms)": (t4 - t3) * 1000.0,
+            "ML Predict (ms)": (t5 - t4) * 1000.0,
             "Total (ms)": total_ms,
             "Deadline Miss": bool(period and total_ms > period * 1000.0),
         }
@@ -237,6 +264,9 @@ def summarise(drive: str, traj: pd.DataFrame, lat: pd.DataFrame, results_dir: Pa
         "Max Latency (ms)": float(total.max()),
         "Mean Camera Metrics (ms)": float(lat["Camera Metrics (ms)"].mean()),
         "Deadline Misses": int(lat["Deadline Miss"].sum()),
+        "Mean ML Predict (ms)": float(lat["ML Predict (ms)"].mean()),
+        "Predicted vs Actual Error Corr": float(traj["Predicted Error (m)"].corr(traj["Online Position Error (m)"])),
+        "Prediction MAE (m)": float((traj["Predicted Error (m)"] - traj["Online Position Error (m)"]).abs().mean()),
     }
 
 
@@ -250,12 +280,16 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--inject", nargs="+", default=[], metavar="SENSOR:START-END",
                         help="Inject faults, e.g. gps:100-160 camera:220-280 imu:330-380")
+    parser.add_argument("--predict", action="store_true",
+                        help="Also predict the localization error per frame with the saved model.")
+    parser.add_argument("--model", type=Path, default=PROJECT_ROOT / "models" / "best_localization_model.joblib")
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
     faults = parse_faults(args.inject)
+    error_model = load_error_model(args.model) if args.predict else None
     output_dir = args.output_dir or args.results_dir / "realtime"
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Platform: {platform.machine()} | {platform.platform()} | CPU temp: {cpu_temperature_c()} C")
@@ -263,7 +297,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     rows = []
     for drive in args.drives:
         train = [d for d in DEFAULT_DRIVES if d != drive]  # leave-one-drive-out bounds
-        traj, lat = replay_drive(drive, args.results_dir, train, args.rate, args.dataset_root, faults)
+        traj, lat = replay_drive(drive, args.results_dir, train, args.rate, args.dataset_root, faults,
+                                 error_model=error_model)
         traj.to_csv(output_dir / f"online_trajectory_{drive}.csv", index=False)
         lat.to_csv(output_dir / f"online_latency_{drive}.csv", index=False)
         if args.inject:
@@ -274,7 +309,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"{drive}: online RMSE {row['Online RMSE (m)']:.2f} m "
               f"(offline {row['Offline Adaptive RMSE (m)']:.2f}, baseline {row['Fixed-noise Baseline RMSE (m)']:.2f}) | "
               f"latency mean {row['Mean Latency (ms)']:.2f} ms, p95 {row['P95 Latency (ms)']:.2f} ms, "
-              f"misses {row['Deadline Misses']}")
+              f"misses {row['Deadline Misses']}"
+              + (f" | ML {row['Mean ML Predict (ms)']:.1f} ms, corr {row['Predicted vs Actual Error Corr']:.2f}"
+                 if error_model else ""))
 
     summary = pd.DataFrame(rows)
     summary["Platform"] = platform.machine()

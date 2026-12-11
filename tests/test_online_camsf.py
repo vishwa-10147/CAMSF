@@ -68,9 +68,10 @@ def test_dashboard_serves_state_and_toggles_faults():
     from http.server import ThreadingHTTPServer
 
     from src.pi_dashboard import DashboardState, make_handler, replay_forever
+    from src.pi_replay import load_error_model
 
     state = DashboardState()
-    threading.Thread(target=replay_forever, args=(state, [DRIVE], RESULTS, None, 100), daemon=True).start()  # 100 Hz: no restart within the wait
+    threading.Thread(target=replay_forever, args=(state, [DRIVE], RESULTS, None, 100, load_error_model(RESULTS.parent / "models" / "best_localization_model.joblib")), daemon=True).start()  # 100 Hz: no restart within the wait
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -79,6 +80,7 @@ def test_dashboard_serves_state_and_toggles_faults():
         assert b"CAMSF" in urllib.request.urlopen(base + "/").read()
         snap = json.load(urllib.request.urlopen(base + "/state?run=0&since=0"))
         assert snap["drive"] == DRIVE and snap["rows"]
+        assert all(r["p"] is not None for r in snap["rows"])  # predictions survive JSON
         req = urllib.request.Request(base + "/fault/gps", method="POST")
         assert json.load(urllib.request.urlopen(req))["gps"] is True
         assert state.is_faulty("gps", 0)

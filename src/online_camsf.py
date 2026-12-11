@@ -100,6 +100,7 @@ class OnlineCAMSF:
         self._distance_sum = 0.0
         self._frames = 0
         self._max_sats = 1e-8
+        self.features: dict[str, float] = {}  # this frame's values, named as in the offline CSVs
 
     # ------------------------------------------------------------------ quality
     def camera_confidence(self, metrics: dict[str, float]) -> float:
@@ -110,6 +111,8 @@ class OnlineCAMSF:
             if column == "Noise":  # noise is inversely related to confidence
                 norm = 1.0 - norm
             score += CAMERA_WEIGHTS[column] * norm
+        self.features.update(metrics)
+        self.features["Camera Confidence"] = score
         return score
 
     def gps_imu_confidence(self, oxts: dict[str, float]) -> tuple[float, float]:
@@ -151,6 +154,13 @@ class OnlineCAMSF:
         }
         gps = sum(GPS_CONFIDENCE_WEIGHTS[k] * v for k, v in gps_quality.items())
         imu = sum(IMU_CONFIDENCE_WEIGHTS[k] * v for k, v in imu_quality.items())
+        self.features.update(oxts)
+        self.features.update(gps_quality)
+        self.features.update(imu_quality)
+        self.features.update({
+            "GPS Distance (m)": distance, "GPS Confidence": gps, "IMU Confidence": imu,
+            "Sensor Confidence Index": 0.60 * gps + 0.40 * imu,  # same formula as imu_confidence.py
+        })
         return gps, imu
 
     # ------------------------------------------------------------------ weights
@@ -162,10 +172,16 @@ class OnlineCAMSF:
             std = float(np.std(hist, ddof=1)) if len(hist) > 1 else 0.0  # matches pandas rolling std
             stability_norm = min(std / self.bounds.stability_high[name], 1.0)
             reliability[name] = value * (1.0 - stability_norm)
+            self.features[f"{name} Confidence Stability"] = std
+            self.features[f"{name} Confidence Reliability"] = reliability[name]
         total = sum(reliability.values())
         if total <= 0:  # every sensor unreliable: fall back to equal shares
-            return {name: 1.0 / len(reliability) for name in reliability}
-        return {name: r / total for name, r in reliability.items()}
+            weights = {name: 1.0 / len(reliability) for name in reliability}
+        else:
+            weights = {name: r / total for name, r in reliability.items()}
+        self.features.update({f"{name} Weight": w for name, w in weights.items()})
+        self.features["Weight Sum"] = sum(weights.values())
+        return weights
 
     # ------------------------------------------------------------------ fusion
     def ekf_step(

@@ -63,7 +63,7 @@ weights, the position error, CPU temperature and ms/frame, plus buttons that
 inject a GPS outage, camera blur or IMU noise while it runs. Loops over the drives.
 
 ```bash
-python -m src.pi_dashboard          # open http://raspberrypi.local:8000 on phone/laptop
+python -m src.pi_dashboard          # open http://raspberrypi.local:8765 on phone/laptop
 python -m src.pi_dashboard --dataset-root datasets/KITTI --drives 2011_09_26_drive_0001_sync
 ```
 
@@ -76,10 +76,25 @@ Phone as the sensor head: *Sensor Logger* (GPS + IMU stream) and *IP Webcam*
 Uses the saved training bounds. No ground truth, so evaluate qualitatively
 (weights drop when GPS is covered / camera is blocked).
 
-### Phase 6 — On-device reliability prediction (optional)
-Load the trained Random-Forest model on the Pi and predict the expected
-localization error per frame; report inference latency. Requires the same
-scikit-learn version on both machines.
+### Phase 6 — On-device reliability prediction (done in code: `--predict`)
+`OnlineCAMSF` now records all 37 model features each frame (same names as the
+offline CSVs), and the saved Random Forest (`models/best_localization_model.joblib`)
+predicts the expected position error live.
+
+```bash
+python -m src.pi_replay --rate 0 --predict     # latency + predicted-vs-actual per drive
+python -m src.pi_dashboard --predict           # purple "predicted error" line on the page
+```
+
+On the development PC: about 15 ms per frame for the 300-tree forest
+(`n_jobs` forced to 1; thread start-up costs more than one row of work),
+predicted vs actual error correlation 0.61–0.68 on 8 drives, 0.23 on drive 0020.
+**Caveat for the report:** the saved model was trained on all 9 drives, so these
+correlations are in-sample. The honest figure is the leave-one-drive-out result
+already in the README (R² 0.42). The online features are also computed causally,
+so they differ slightly from the offline features the model was trained on.
+A scikit-learn version mismatch between PC and Pi only raises a warning, but keep
+them on the same version.
 
 ## Pi 5 setup
 

@@ -5,7 +5,8 @@ Replays the KITTI drives at 10 Hz through the causal CAMSF in a background
 thread and serves a single web page (no external libraries) that shows the
 trajectory, adaptive weights and error live, with buttons to inject faults.
 
-    python -m src.pi_dashboard                 # then open http://raspberrypi.local:8000
+    python -m src.pi_dashboard                 # then open http://raspberrypi.local:8765
+    python -m src.pi_dashboard --predict       # also show the ML-predicted error
     python -m src.pi_dashboard --dataset-root datasets/KITTI --drives 2011_09_26_drive_0001_sync
 
 No authentication: run it only on a network you trust (home Wi-Fi / phone hotspot).
@@ -22,15 +23,21 @@ from typing import Iterable
 from urllib.parse import parse_qs, urlparse
 
 from .camera_quality import DEFAULT_DRIVES
-from .pi_replay import FAULT_SENSORS, PROJECT_ROOT, cpu_temperature_c, replay_frames
+from .pi_replay import FAULT_SENSORS, PROJECT_ROOT, cpu_temperature_c, load_error_model, replay_frames
 
 # Short keys keep the JSON small for phones on a hotspot.
 FIELDS = {
     "f": "Frame", "x": "X Online", "y": "Y Online", "gx": "X GT (m)", "gy": "Y GT (m)",
     "fx": "X Fix (m)", "fy": "Y Fix (m)", "ok": "GPS Available",
     "wc": "Camera Weight", "wg": "GPS Weight", "wi": "IMU Weight",
-    "e": "Online Position Error (m)",
+    "e": "Online Position Error (m)", "p": "Predicted Error (m)",
 }
+
+
+def _clean(value):
+    if isinstance(value, float):
+        return None if value != value else round(value, 3)  # NaN is not valid JSON
+    return value
 
 
 class DashboardState:
@@ -63,7 +70,7 @@ class DashboardState:
 
 
 def replay_forever(state: DashboardState, drives: list[str], results_dir: Path,
-                   dataset_root: Path | None, rate_hz: float) -> None:
+                   dataset_root: Path | None, rate_hz: float, error_model: dict | None = None) -> None:
     while True:
         for drive in drives:
             train = [d for d in DEFAULT_DRIVES if d != drive]
@@ -71,9 +78,8 @@ def replay_forever(state: DashboardState, drives: list[str], results_dir: Path,
                 state.drive, state.rows = drive, []
                 state.run += 1
             for traj, lat in replay_frames(drive, results_dir, train, rate_hz, dataset_root,
-                                           state.is_faulty):
-                row = {k: (round(v, 3) if isinstance(v, float) else v)
-                       for k, v in ((k, traj[c]) for k, c in FIELDS.items())}
+                                           state.is_faulty, error_model=error_model):
+                row = {k: _clean(traj[c]) for k, c in FIELDS.items()}
                 with state.lock:
                     state.rows.append(row)
                     state.latency_ms = lat["Total (ms)"]
@@ -125,7 +131,9 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--results-dir", type=Path, default=PROJECT_ROOT / "results")
     parser.add_argument("--dataset-root", type=Path, default=None)
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--predict", action="store_true", help="Show the model's predicted error live.")
+    parser.add_argument("--model", type=Path, default=PROJECT_ROOT / "models" / "best_localization_model.joblib")
+    parser.add_argument("--port", type=int, default=8765)  # 8000/8080 are often taken (e.g. Docker)
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -134,7 +142,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     state = DashboardState()
     threading.Thread(
         target=replay_forever,
-        args=(state, args.drives, args.results_dir, args.dataset_root, args.rate),
+        args=(state, args.drives, args.results_dir, args.dataset_root, args.rate,
+              load_error_model(args.model) if args.predict else None),
         daemon=True,
     ).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))

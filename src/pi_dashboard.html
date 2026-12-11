@@ -6,7 +6,7 @@
 <title>CAMSF live — Raspberry Pi 5</title>
 <style>
   :root { --bg:#0f1419; --panel:#182028; --line:#2a3540; --text:#e6edf3; --dim:#8b98a5;
-          --cam:#f0a23b; --gps:#4ea1ff; --imu:#46c37b; --gt:#8b98a5; --est:#ff5d73; }
+          --cam:#f0a23b; --gps:#4ea1ff; --imu:#46c37b; --gt:#8b98a5; --est:#ff5d73; --pred:#c792ea; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
   header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:6px 18px; align-items:baseline; }
@@ -69,11 +69,15 @@
   <section class="full">
     <h2>Position error vs ground truth (m)</h2>
     <canvas id="error" height="140" aria-label="Position error over time"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--est)"></i>Actual error</span>
+      <span id="predLegend" hidden><i style="background:var(--pred)"></i>Predicted by Random Forest (on the Pi)</span>
+    </div>
   </section>
 </main>
 <script>
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const C = { cam:css('--cam'), gps:css('--gps'), imu:css('--imu'), gt:css('--gt'), est:css('--est'), line:css('--line'), dim:css('--dim') };
+const C = { cam:css('--cam'), gps:css('--gps'), imu:css('--imu'), gt:css('--gt'), est:css('--est'), pred:css('--pred'), line:css('--line'), dim:css('--dim') };
 const WINDOW = 200;
 let rows = [], run = 0, next = 0, lastState = null;
 
@@ -116,6 +120,7 @@ function drawSeries(id, series, yMax) {
   for (const [key, color] of series) {
     ctx.beginPath();
     view.forEach((r, i) => {
+      if (r[key] == null) return;
       const px = (i / (WINDOW - 1)) * w, py = h - 3 - Math.min(r[key] / yMax, 1) * (h - 6);
       i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
     });
@@ -136,8 +141,10 @@ function render(state) {
   document.querySelectorAll('button[data-sensor]').forEach(b => b.setAttribute('aria-pressed', state.faults[b.dataset.sensor]));
   drawTrajectory();
   drawSeries('weights', [['wc', C.cam], ['wg', C.gps], ['wi', C.imu]], 1);
-  const errMax = Math.max(5, ...rows.slice(-WINDOW).map(r => r.e));
-  drawSeries('error', [['e', C.est]], Math.ceil(errMax));
+  const hasPred = last && last.p != null;
+  document.getElementById('predLegend').hidden = !hasPred;
+  const errMax = Math.max(5, ...rows.slice(-WINDOW).map(r => Math.max(r.e, r.p ?? 0)));
+  drawSeries('error', hasPred ? [['e', C.est], ['p', C.pred]] : [['e', C.est]], Math.ceil(errMax));
 }
 
 async function poll() {
